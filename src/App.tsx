@@ -1,5 +1,7 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { appLocalDataDir, join } from "@tauri-apps/api/path";
+import { Stronghold } from "@tauri-apps/plugin-stronghold";
 import { Plus, MonitorPlay, Trash2, Server } from "lucide-react";
 import { v4 as uuidv4 } from "uuid";
 import "./App.css";
@@ -39,30 +41,70 @@ export default function App() {
   
   const [status, setStatus] = useState<{type: 'idle'|'loading'|'success'|'error', msg: string}>({type: 'idle', msg: ''});
 
-  // Load from persistent local file via Rust
+  // Load from persistent local file via Stronghold
   useEffect(() => {
     async function loadData() {
       try {
-        const saved: string = await invoke("load_connections");
-        const parsed = JSON.parse(saved);
-        // Map older objects dynamically
-        const migrated = parsed.map((c: any) => ({ ...DEFAULT_CONN, ...c }));
-        setConnections(migrated);
-        if (migrated.length > 0) setActiveId(migrated[0].id);
+        const vaultPath = await join(await appLocalDataDir(), ".macRdpVault.hold");
+        const stronghold = await Stronghold.load(vaultPath, "mac_rdp_secure_vault_123");
+        let client;
+        try {
+          client = await stronghold.loadClient("main_client");
+        } catch {
+          client = await stronghold.createClient("main_client");
+        }
+        
+        const store = client.getStore();
+        const saved = await store.get("connections_data");
+        
+        if (saved && saved.length > 0) {
+          const jsonString = new TextDecoder().decode(new Uint8Array(saved));
+          const parsed = JSON.parse(jsonString);
+          // Map older objects dynamically
+          const migrated = parsed.map((c: any) => ({ ...DEFAULT_CONN, ...c }));
+          setConnections(migrated);
+          if (migrated.length > 0) setActiveId(migrated[0].id);
+        }
       } catch (e) {
-        console.error("Failed to parse connections", e);
+        console.error("Failed to load connections from stronghold", e);
       }
       setIsLoaded(true);
     }
     loadData();
   }, []);
 
-  // Save via Rust whenever connections change
+  // Save via Stronghold whenever connections change (Debounced to avoid lag)
   useEffect(() => {
-    if (isLoaded) {
-      invoke("save_connections", { jsonStr: JSON.stringify(connections) })
-        .catch(console.error);
-    }
+    if (!isLoaded) return;
+
+    // Set a debounce timeout to avoid hitting Stronghold on every single keystroke
+    const timeoutId = setTimeout(() => {
+      async function saveData() {
+        try {
+          const vaultPath = await join(await appLocalDataDir(), ".macRdpVault.hold");
+          // Stronghold.load invokes Argon2 hashing which is computationally heavy
+          const stronghold = await Stronghold.load(vaultPath, "mac_rdp_secure_vault_123");
+          let client;
+          try {
+            client = await stronghold.loadClient("main_client");
+          } catch {
+            client = await stronghold.createClient("main_client");
+          }
+          const store = client.getStore();
+          
+          const jsonString = JSON.stringify(connections);
+          const bytesArray = Array.from(new TextEncoder().encode(jsonString));
+          
+          await store.insert("connections_data", bytesArray);
+          await stronghold.save();
+        } catch (e) {
+          console.error("Failed to save connections to stronghold", e);
+        }
+      }
+      saveData();
+    }, 500); // 500ms delay after you stop typing
+
+    return () => clearTimeout(timeoutId);
   }, [connections, isLoaded]);
 
   const activeConn = connections.find(c => c.id === activeId) || DEFAULT_CONN;
